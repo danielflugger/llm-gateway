@@ -1,9 +1,11 @@
 /// <reference types="@cloudflare/workers-types" />
 import { DEFAULT_CACHE, ResponseCache, sha256, type Embedder, type KV, type VectorIndex } from "./core/cache";
-import { handle, type GovernorClient, type Ledger, type LedgerRow } from "./core/gateway";
+import { handle, handleStream, type GovernorClient, type Ledger, type LedgerRow, type TenantPolicy } from "./core/gateway";
 import { Governor, type GovernorConfig, type GovernorState } from "./core/governor";
 import { DEFAULT_ROUTER } from "./core/router";
+import { CircuitBreaker, FallbackProvider } from "./core/resilience";
 import type { ChatRequest } from "./core/types";
+import { apiError } from "./core/validate";
 import { AnthropicProvider } from "./providers/anthropic";
 
 export interface Env {
@@ -13,7 +15,8 @@ export interface Env {
   LEDGER: D1Database;
   GOVERNOR: DurableObjectNamespace;
   ANTHROPIC_API_KEY: string;
-  /** JSON: { "<sha256 of api key>": { "tenant": "acme", "ratePerMin": 120, "burst": 30, "monthlyBudgetUsd": 200 } } */
+  /** JSON: { "<sha256 of api key>": { "tenant": "acme", "ratePerMin": 120, "burst": 30, "monthlyBudgetUsd": 200,
+   *          "maxTier": "light" (optional), "minTier": "heavy" (optional) } } */
   TENANTS: string;
   CACHE_ENTITIES?: string;      // comma-separated domain nouns for the entity guard
   CACHE_ACTIONS?: string;       // JSON: { "cancel": ["cancel","stop","end"], ... } for the action guard
@@ -22,7 +25,17 @@ export interface Env {
   EMBED_MODEL?: string;
 }
 
-type Tenant = { tenant: string } & GovernorConfig;
+type Tenant = { tenant: string } & GovernorConfig & TenantPolicy;
+
+const MAX_BODY = 1_000_000;
+// If a model is overloaded or down, try the next one. Breaker state lives in this
+// isolate's memory: good enough to stop hammering a failing model from one location.
+const FALLBACKS: Record<string, string[]> = {
+  "claude-opus-5-5": ["claude-sonnet-5-5"],
+  "claude-sonnet-5-5": ["claude-opus-5-5"],
+  "claude-haiku-5-5": ["claude-sonnet-5-5"],
+};
+const breaker = new CircuitBreaker();
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -30,13 +43,14 @@ export default {
     const key = (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
     const tenants = JSON.parse(env.TENANTS) as Record<string, Tenant>;
     const t = key ? tenants[await sha256(key)] : undefined;
-    if (!t) return json({ error: "unauthorized" }, 401);
+    if (!t) return json(apiError("invalid API key", "authentication_error"), 401);
 
     if (url.pathname === "/v1/stats" && request.method === "GET") return stats(env, t.tenant);
-    if (url.pathname !== "/v1/chat/completions" || request.method !== "POST") return json({ error: "not found" }, 404);
+    if (url.pathname !== "/v1/chat/completions" || request.method !== "POST") return json(apiError("not found", "not_found"), 404);
+    if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(apiError("request body too large"), 413);
 
     let req: ChatRequest;
-    try { req = await request.json(); } catch { return json({ error: "invalid JSON" }, 400); }
+    try { req = await request.json(); } catch { return json(apiError("invalid JSON"), 400); }
 
     const cache = new ResponseCache(kvAdapter(env.CACHE), vectorAdapter(env.VECTORS), embedder(env), {
       ...DEFAULT_CACHE,
@@ -45,13 +59,22 @@ export default {
       entities: (env.CACHE_ENTITIES ?? "").split(",").map(s => s.trim()).filter(Boolean),
       actions: JSON.parse(env.CACHE_ACTIONS ?? "{}"),
     });
-    const out = await handle(t.tenant, req, {
-      provider: new AnthropicProvider(env.ANTHROPIC_API_KEY),
+    const deps = {
+      provider: new FallbackProvider(new AnthropicProvider(env.ANTHROPIC_API_KEY), FALLBACKS, breaker),
       cache,
       governor: governorClient(env, t),
       ledger: d1Ledger(env.LEDGER),
       router: DEFAULT_ROUTER,
-    }, request.headers.get("x-gateway-route"));
+      policy: { maxTier: t.maxTier, minTier: t.minTier },
+      idempotency: kvAdapter(env.CACHE),
+    };
+    const opts = { route: request.headers.get("x-gateway-route"), idempotencyKey: request.headers.get("idempotency-key") };
+    if (req.stream === true) {
+      const out = await handleStream(t.tenant, req, deps, opts);
+      if (out.body instanceof ReadableStream) return new Response(out.body, { status: out.status, headers: out.headers });
+      return json(out.body, out.status, out.headers);
+    }
+    const out = await handle(t.tenant, req, deps, opts);
     return json(out.body, out.status, out.headers);
   },
 };

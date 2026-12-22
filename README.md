@@ -6,6 +6,10 @@ A drop-in, OpenAI-style `/v1/chat/completions` proxy on **Cloudflare Workers** t
 - **Response caching.** An exact cache (Workers KV) is on by default. A semantic cache (Workers AI embeddings + Vectorize) exists but is **off by default**, because the benchmark below showed it adds wrong answers and almost no savings. When a route opts in, it matches short free-form questions only, at 0.90 similarity, and IDs, domain entities and actions must also match.
 - **Budget caps and rate limits.** One Durable Object per tenant runs a token bucket (429 + `retry-after`) and a monthly dollar cap (402). Each request reserves its worst-case cost up front and settles the actual cost from provider usage.
 - **Savings ledger.** Each request writes its cost, the heavy-model baseline cost and the difference to D1. `GET /v1/stats` returns 30-day totals per tenant.
+- **Failover.** If a model is overloaded or down (408/409/429/5xx, timeouts), the request moves to the next model in its chain, and a per-model circuit breaker skips a failing model for a cooldown. Bad requests (other 4xx) are never retried elsewhere. The ledger bills the model that actually answered, and `x-gateway-fallback-from` says when it happened.
+- **Streaming.** `stream: true` returns OpenAI-style `chat.completion.chunk` server-sent events. Failover can happen only before the first chunk. Usage is settled and logged when the stream ends, even if the client disconnects, and cache hits are replayed as a stream.
+- **Idempotency keys.** A retried request with the same `Idempotency-Key` gets the first response back and is never charged twice. Reusing a key with a different body returns 409.
+- **Validation and tenant policy.** Requests are checked (roles, content types, the last turn being from the user, `max_tokens` bounds, 1 MB body), and errors come back in the OpenAI error format. A tenant can be capped to the light model (`maxTier`) or pinned to the heavy one (`minTier`).
 
 ## Measured results
 
@@ -41,12 +45,13 @@ Routing agreed with the labels on 97.1% of requests and never sent an easy promp
 
 ```
 client ──► Worker (/v1/chat/completions)
-             │ auth: sha256(api key) → tenant
+             │ auth: sha256(api key) → tenant · validate · Idempotency-Key replay
              ├─► route()            light | heavy, with reasons
              ├─► ResponseCache      KV exact  ─┐  (semantic: Workers AI embed → Vectorize,
              │                                 │   opt-in, short questions, guards)
              ├─► TenantGovernor DO  token bucket + monthly $ cap (reserve → settle)
-             ├─► Claude (Anthropic SDK)
+             ├─► FallbackProvider   Opus→Sonnet, Haiku→Sonnet; per-model circuit breaker
+             ├─► Claude (Anthropic SDK, JSON or SSE stream)
              └─► D1 ledger          cost, baseline, saved, cache, route reasons
 ```
 
@@ -55,7 +60,9 @@ client ──► Worker (/v1/chat/completions)
 | `src/core/router.ts` | Scored, explainable routing; override header; pinned models |
 | `src/core/cache.ts` | Exact + semantic cache, scope = tenant + model + conversation prefix, entity/action/ID signature guard |
 | `src/core/governor.ts` | Token bucket and monthly budget with reservations |
-| `src/core/gateway.ts` | Request pipeline and per-request savings accounting |
+| `src/core/gateway.ts` | Request pipeline (JSON and streaming), idempotency, tenant policy, per-request savings accounting |
+| `src/core/resilience.ts` | Fallback chains and per-model circuit breaker (closed, open, half-open) |
+| `src/core/validate.ts` | Request validation and OpenAI-style error bodies |
 | `src/worker.ts` | Cloudflare bindings: KV, Vectorize, Workers AI, D1, Durable Object |
 | `bench/` | Labeled workload and replay benchmark |
 
@@ -63,7 +70,7 @@ client ──► Worker (/v1/chat/completions)
 
 ```bash
 npm install
-npm test            # 12 tests
+npm test            # 22 tests
 npm run typecheck
 npm run bench       # ~15 min on 2 CPU cores; downloads the TF.js sentence encoder
 ```
@@ -87,6 +94,12 @@ curl https://<worker>/v1/chat/completions -H "authorization: Bearer $KEY" \
 ```
 
 `temperature` decides whether a request may be cached at all, but it isn't forwarded, because current Claude models reject sampling parameters.
+
+## Design notes
+
+- **Fail over before the first byte only.** Once a client has partial text, switching models mid-answer would splice two different answers together, so a late error is passed through as an SSE error event instead.
+- **Reserve, then settle.** Admission reserves the worst case (full `max_tokens` on the routed model), so concurrent requests can't overshoot the cap. Settlement replaces the reservation with the real cost from provider usage. A failed call settles at zero.
+- **Breaker state is per isolate.** It lives in Worker memory, which is enough to stop one location from hammering a failing model. A global breaker would go in the tenant Durable Object.
 
 ## Next steps
 

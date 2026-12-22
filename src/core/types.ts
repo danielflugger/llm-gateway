@@ -7,8 +7,11 @@ export interface ChatRequest {
   temperature?: number;
   tools?: unknown[];
   user?: string;
+  stream?: boolean;
 }
 export interface Usage { prompt_tokens: number; completion_tokens: number }
+/** One piece of a streamed completion: text, or the final usage. */
+export interface StreamChunk { delta?: string; usage?: Usage; finish_reason?: string }
 export interface ChatResponse {
   id: string;
   model: string;
