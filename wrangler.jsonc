@@ -1,0 +1,14 @@
+{
+  "name": "llm-gateway",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "kv_namespaces": [{ "binding": "CACHE", "id": "<create with: wrangler kv namespace create CACHE>" }],
+  "vectorize": [{ "binding": "VECTORS", "index_name": "llm-gateway-cache" }],
+  "ai": { "binding": "AI" },
+  "d1_databases": [{ "binding": "LEDGER", "database_name": "llm-gateway-ledger", "database_id": "<create with: wrangler d1 create llm-gateway-ledger>" }],
+  "durable_objects": { "bindings": [{ "name": "GOVERNOR", "class_name": "TenantGovernor" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TenantGovernor"] }],
+  "vars": { "SEMANTIC_CACHE": "off", "SEMANTIC_THRESHOLD": "0.9", "CACHE_ENTITIES": "order,invoice,subscription,account,password,refund,plan,seat,workspace,project,payment,card,report,integration" }
+  // secrets: ANTHROPIC_API_KEY, TENANTS  (wrangler secret put ...)
+}
